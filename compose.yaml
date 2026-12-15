@@ -1,0 +1,30 @@
+# Pour aller plus loin (TP1) : remplace les deux `docker run` de la séance.
+#   docker compose up --build
+#   curl localhost:3000/health
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: excuses
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d excuses"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    networks: [excuses-net]
+
+  app:
+    build: .
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@db:5432/excuses
+    ports:
+      - "3000:3000"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [excuses-net]
+
+networks:
+  excuses-net:
+    name: excuses-net

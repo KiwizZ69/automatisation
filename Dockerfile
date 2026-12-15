@@ -15,7 +15,7 @@ ARG GIT_SHA
 ARG BUILD_DATE
 ENV GIT_SHA=${GIT_SHA}
 ENV BUILD_DATE=${BUILD_DATE}
-LABEL org.opencontainers.image.source="https://github.com/<ton-user>/<ton-repo>"
+LABEL org.opencontainers.image.source="https://github.com/KiwizZ69/automatisation"
 
 EXPOSE 3000
 USER node
