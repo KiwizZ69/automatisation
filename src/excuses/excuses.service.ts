@@ -18,7 +18,7 @@ export class ExcusesService {
   findRandom(): Promise<Excuse | null> {
     return this.excuses
       .createQueryBuilder('excuse')
-      .orderBy('RANDOM()')
+      .orderBy('RAND()')
       .limit(1)
       .getOne();
   }
