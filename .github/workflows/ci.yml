@@ -88,3 +88,29 @@ jobs:
           done
           echo "La version ${SHA} n'est jamais arrivée sur ${{ vars.APP_URL }}"
           exit 1
+
+  notify-ko:
+    needs: [test, image, deploy]
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Notify Discord — failed
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          curl -fsS -X POST "${{ secrets.DISCORD_WEBHOOK_URL }}" \
+            -H "Content-Type: application/json" \
+            -d "{\"content\":\"❌ Pipeline en échec sur ${{ github.repository }} — ${{ github.event_name }} ${{ github.ref_name }} (sha ${GITHUB_SHA:0:7}) : ${RUN_URL}\"}"
+
+  notify-ok:
+    needs: deploy
+    if: success()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Notify Discord — deployed
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          curl -fsS -X POST "${{ secrets.DISCORD_WEBHOOK_URL }}" \
+            -H "Content-Type: application/json" \
+            -d "{\"content\":\"✅ ${{ github.repository }} déployé en production (sha ${GITHUB_SHA:0:7}) : ${{ vars.APP_URL }} — ${RUN_URL}\"}"
