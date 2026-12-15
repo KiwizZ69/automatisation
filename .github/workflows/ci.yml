@@ -83,7 +83,13 @@ jobs:
             GIT_SHA=${{ steps.meta.outputs.short_sha }}
             BUILD_DATE=${{ steps.meta.outputs.build_date }}
       - name: Scan image (Trivy)
-        run: docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.77.0 image --no-progress --severity HIGH,CRITICAL --exit-code 1 excuses:ci
+        # Le template affiche chaque vulnérabilité en annotation GitHub (visible dans la PR / le résumé du run)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.77.0 \
+            image --no-progress --severity HIGH,CRITICAL --exit-code 1 \
+            --format template \
+            --template '{{ range . }}{{ $t := .Target }}{{ range .Vulnerabilities }}::error title=Trivy {{ .Severity }}::{{ .VulnerabilityID }} {{ .PkgName }} {{ .InstalledVersion }} (corrigé en {{ .FixedVersion }}) — {{ $t }}{{ "\n" }}{{ end }}{{ end }}' \
+            excuses:ci
       - name: Push image
         run: |
           IMAGE="${{ steps.meta.outputs.image }}:sha-${{ steps.meta.outputs.short_sha }}"
