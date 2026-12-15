@@ -69,12 +69,20 @@ jobs:
   deploy:
     needs: image
     runs-on: ubuntu-latest
+    env:
+      # Garde-fou : tant que le secret / la variable ne sont pas créés, on saute le déploiement
+      CAN_DEPLOY: ${{ secrets.RENDER_DEPLOY_HOOK != '' && vars.APP_URL != '' }}
     steps:
+      - name: Deploy not configured
+        if: env.CAN_DEPLOY != 'true'
+        run: echo "::warning::RENDER_DEPLOY_HOOK (secret) ou APP_URL (variable) absent — déploiement sauté"
       - name: Trigger Render deploy
+        if: env.CAN_DEPLOY == 'true'
         run: |
           curl -fsS -X POST \
             "${{ secrets.RENDER_DEPLOY_HOOK }}&imgURL=ghcr.io%2Fkiwizz69%2Fexcuses-as-a-service%3Asha-${GITHUB_SHA:0:7}"
       - name: Wait for /version
+        if: env.CAN_DEPLOY == 'true'
         run: |
           SHA="${GITHUB_SHA:0:7}"
           for i in $(seq 1 18); do
@@ -93,8 +101,14 @@ jobs:
     needs: [test, image, deploy]
     if: failure()
     runs-on: ubuntu-latest
+    env:
+      CAN_NOTIFY: ${{ secrets.DISCORD_WEBHOOK_URL != '' }}
     steps:
+      - name: Webhook not configured
+        if: env.CAN_NOTIFY != 'true'
+        run: echo "::warning::DISCORD_WEBHOOK_URL absent — notification sautée"
       - name: Notify Discord — failed
+        if: env.CAN_NOTIFY == 'true'
         env:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
@@ -106,8 +120,14 @@ jobs:
     needs: deploy
     if: success()
     runs-on: ubuntu-latest
+    env:
+      CAN_NOTIFY: ${{ secrets.DISCORD_WEBHOOK_URL != '' }}
     steps:
+      - name: Webhook not configured
+        if: env.CAN_NOTIFY != 'true'
+        run: echo "::warning::DISCORD_WEBHOOK_URL absent — notification sautée"
       - name: Notify Discord — deployed
+        if: env.CAN_NOTIFY == 'true'
         env:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
