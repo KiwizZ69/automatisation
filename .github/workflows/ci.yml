@@ -39,7 +39,7 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - run: npm run lint
+      - run: npm run lintt
       - run: npm run build
       - run: npm test
       - run: npm run test:e2e
