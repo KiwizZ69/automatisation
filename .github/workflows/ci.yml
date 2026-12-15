@@ -2,8 +2,9 @@ name: ci
 
 on:
   pull_request:
+  # Toutes les branches : sans gh, pas de PR possible depuis ce poste —
+  # le run sur push de la branche tient lieu de check de PR.
   push:
-    branches: [main]
 
 jobs:
   node-version:
@@ -44,9 +45,16 @@ jobs:
       - run: npm test
       - run: npm run test:e2e
 
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Scan for secrets
+        run: docker run --rm -v "$GITHUB_WORKSPACE:/repo" zricethezav/gitleaks:v8.30.1 dir /repo --redact --verbose
+
   image:
-    needs: test
-    if: github.event_name == 'push'
+    needs: [test, security]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -98,7 +106,7 @@ jobs:
           exit 1
 
   notify-ko:
-    needs: [test, image, deploy]
+    needs: [test, security, image, deploy]
     if: failure()
     runs-on: ubuntu-latest
     env:
