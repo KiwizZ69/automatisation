@@ -52,9 +52,9 @@ jobs:
       - name: Scan for secrets
         run: docker run --rm -v "$GITHUB_WORKSPACE:/repo" zricethezav/gitleaks:v8.30.1 dir /repo --redact --verbose
 
+  # Build + scan sur chaque PR / branche ; login + push uniquement sur main
   image:
     needs: [test, security]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -68,6 +68,7 @@ jobs:
           echo "short_sha=${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
           echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
       - name: Login to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -91,6 +92,7 @@ jobs:
             --template '{{ range . }}{{ $t := .Target }}{{ range .Vulnerabilities }}::error title=Trivy {{ .Severity }}::{{ .VulnerabilityID }} {{ .PkgName }} {{ .InstalledVersion }} (corrigé en {{ .FixedVersion }}) — {{ $t }}{{ "\n" }}{{ end }}{{ end }}' \
             excuses:ci
       - name: Push image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
           IMAGE="${{ steps.meta.outputs.image }}:sha-${{ steps.meta.outputs.short_sha }}"
           docker tag excuses:ci "$IMAGE"
@@ -98,6 +100,7 @@ jobs:
 
   deploy:
     needs: image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     env:
       # Garde-fou : tant que le secret / la variable ne sont pas créés, on saute le déploiement
