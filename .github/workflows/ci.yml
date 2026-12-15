@@ -61,18 +61,34 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v5
-      - name: Login to GHCR
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-      - name: Build and push image
+      - name: Metadata
+        id: meta
         run: |
-          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/excuses-as-a-service"
-          TAG="sha-${GITHUB_SHA:0:7}"
-          docker build \
-            --build-arg GIT_SHA="${GITHUB_SHA:0:7}" \
-            --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            -t "${IMAGE}:${TAG}" \
-            .
-          docker push "${IMAGE}:${TAG}"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/excuses-as-a-service" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
+          echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+      - name: Login to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: excuses:ci
+          build-args: |
+            GIT_SHA=${{ steps.meta.outputs.short_sha }}
+            BUILD_DATE=${{ steps.meta.outputs.build_date }}
+      - name: Scan image (Trivy)
+        run: docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.77.0 image --no-progress --severity HIGH,CRITICAL --exit-code 1 excuses:ci
+      - name: Push image
+        run: |
+          IMAGE="${{ steps.meta.outputs.image }}:sha-${{ steps.meta.outputs.short_sha }}"
+          docker tag excuses:ci "$IMAGE"
+          docker push "$IMAGE"
 
   deploy:
     needs: image
