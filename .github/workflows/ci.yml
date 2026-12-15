@@ -2,6 +2,8 @@ name: ci
 
 on:
   pull_request:
+  push:
+    branches: [main]
 
 jobs:
   node-version:
@@ -41,3 +43,25 @@ jobs:
       - run: npm run build
       - run: npm test
       - run: npm run test:e2e
+
+  image:
+    needs: test
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Login to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Build and push image
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/excuses-as-a-service"
+          TAG="sha-${GITHUB_SHA:0:7}"
+          docker build \
+            --build-arg GIT_SHA="${GITHUB_SHA:0:7}" \
+            --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            -t "${IMAGE}:${TAG}" \
+            .
+          docker push "${IMAGE}:${TAG}"
