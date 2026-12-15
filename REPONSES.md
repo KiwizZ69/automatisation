@@ -132,3 +132,88 @@ Sur ma machine, Postgres (via `-p 5432:5432`) écoute sur le `localhost` **de l'
 - `compose.yaml` : services `db` (avec healthcheck `pg_isready`) et `app` (`depends_on: condition: service_healthy`) sur `excuses-net` → `docker compose up --build`.
 - En `root`, une faille dans l'appli (RCE dans une dépendance) donnerait les droits root **dans** le conteneur : modification des fichiers de l'image, installation d'outils, et un point de départ bien meilleur pour une évasion vers l'hôte. `USER node` applique le principe du moindre privilège.
 - `:latest` vs `:<sha>` : `latest` est un tag **mobile** (il bouge à chaque push), `<sha>` est **immuable** et traçable jusqu'au commit.
+
+---
+
+# Séance 2 — Le pipeline de bout en bout
+
+Fichier : `.github/workflows/ci.yml` — chaîne `test → image → deploy → notify-ok`, et `notify-ko` en cas d'échec.
+
+## Partie A — Prédictions et constats
+
+### A1 — Workflow sur les pull requests
+
+- `run: node --version` → le log affiche `v24.x` : Node est installé **sur le runner** par `setup-node`.
+- **Prédiction** : avec `on: pull_request`, GitHub lit le workflow **dans le commit de la PR** (le merge de la branche dans `main`) : le fichier n'a pas besoin d'être sur `main`. Avec `on: push` seul, le workflow tournerait à chaque push sur `ci-test`, mais rien ne serait rattaché à la PR (pas de check sur la PR, pas de protection possible).
+- **Échec provoqué** (indentation de `- run:` cassée) : run en échec immédiat « Invalid workflow file », aucun job exécuté (run 49587566276). Corrigé au commit suivant.
+
+### A2 — Job `test` avec Postgres
+
+- **Prédiction : pourquoi `localhost` et pas `db` ?** Le job tourne **directement sur la VM du runner** (pas dans un conteneur) ; le service Postgres est un conteneur dont le port 5432 est publié sur la VM (`ports: 5432:5432`). On le joint donc par `localhost:5432`. (Si le job tournait lui-même dans un `container:`, on utiliserait le nom du service `postgres`.)
+- J'ai ajouté un `--health-cmd pg_isready` au service : GitHub attend que Postgres soit prêt avant de lancer les étapes.
+- **Échec provoqué** (`postgres:wrong`) : `npm ci`, `lint`, `build` et les tests unitaires passent (ils n'utilisent pas la base), **`npm run test:e2e` échoue** (authentification refusée pour l'utilisateur `postgres`), run 49588144963. Mot de passe remis → vert (run 49588583101).
+- Protection de branche : ruleset sur `main`, « Require status checks to pass » → check `test`.
+
+### A3 — Job `image`
+
+- **Prédiction : pourquoi `if: github.event_name == 'push'` ?** Sur une PR, le code n'est pas encore accepté : on ne publie pas d'image pour une proposition (et une PR venant d'un fork n'a pas le droit d'écrire sur GHCR). L'image n'est construite que pour ce qui arrive sur `main`. Constat : sur la PR, `image` est `skipped`.
+- **Sans `packages: write`** : le `GITHUB_TOKEN` n'a que les droits par défaut (lecture) → `docker push` est refusé (`denied: permission_denied: write_package`).
+- Tag `sha-<7 premiers caractères du commit>`, `GIT_SHA` = le même sha court (c'est ce que renvoie `/version`).
+
+### A4 — Job `deploy`
+
+- **Prédiction : pourquoi `imgURL` est URL-encodé ?** Il est passé dans la **query string** de l'URL du deploy hook : `/` et `:` ont un sens dans une URL, on les encode (`%2F`, `%3A`) pour qu'ils soient lus comme des données, pas comme une partie de l'URL.
+- **Deploy hook rejoué deux fois** : Render lance (ou met en file) un second déploiement de la **même** image ; c'est idempotent du point de vue du résultat (même image, même version), on perd juste un redémarrage. Le hook n'est qu'un « déclencheur ».
+- Boucle d'attente : 18 essais × 10 s ≈ 3 min ; `exit 0` dès que `/version` contient `"commit":"<sha>"`, sinon `exit 1`.
+- Retour arrière :
+  ```bash
+  curl -X POST "$RENDER_DEPLOY_HOOK&imgURL=ghcr.io%2Fkiwizz69%2Fexcuses-as-a-service%3Asha-<ancien>"
+  curl https://<service>.onrender.com/version   # → commit = <ancien>
+  ```
+
+### A5 — Notifications
+
+- **Prédiction : pourquoi `if: failure()` au niveau du job ?** Un job ne s'exécute par défaut que si tous ses `needs` ont réussi (`success()` implicite). `failure()` au niveau du job le fait tourner **précisément quand un des jobs attendus a échoué**. Sur une PR où `deploy` est ignoré (`skipped`), si tout est vert `failure()` est faux → `notify-ko` est `skipped` ; si `test` échoue, `failure()` est vrai → message ❌.
+- **Échec provoqué** (`npm run lintt`) : `test` rouge sur l'étape lint (`Missing script: "lintt"`), `notify-ko` déclenché (run 49589731952).
+- `notify-ok` : `needs: deploy` + `if: success()` → ne tourne qu'après un déploiement réussi sur `main`.
+
+## Partie B — Sous le capot
+
+### 1. `actions/checkout` et `actions/setup-node`
+
+- **`checkout`** : le runner démarre sur une VM **vide** ; l'action clone le dépôt (par défaut un `fetch --depth 1` du commit qui a déclenché le run — pour une PR, le commit de merge `refs/pull/N/merge`) dans `$GITHUB_WORKSPACE`, avec un jeton temporaire. Sans elle, pas de `package.json` ni de `package-lock.json` → `npm ci` échoue (`ENOENT`).
+- **`setup-node`** : télécharge la version de Node demandée (ou la prend dans le cache d'outils du runner), l'ajoute au `PATH`, et avec `cache: npm` restaure/sauvegarde le cache `~/.npm` indexé sur le hash du lockfile. Sans elle, on utiliserait le Node **préinstallé** sur l'image `ubuntu-latest` (version non maîtrisée, peut-être pas 24 → `engines` non respecté, comportements différents) et sans cache.
+
+### 2. `sha-…` vs `latest`
+
+`latest` est un tag **mobile** : il désigne « la dernière image poussée », qui change à chaque push. On ne sait pas ce qui tourne réellement, deux machines peuvent tirer deux images différentes sous le même nom, et on ne peut pas revenir à « l'ancien latest ». Le tag `sha-…` est **unique et immuable** par commit : traçabilité (image ↔ commit ↔ `/version`) et **retour arrière** trivial — chaque version précédente reste disponible sur GHCR, il suffit de rejouer le deploy hook avec l'ancien `sha-…`.
+
+### 3. `GITHUB_TOKEN` vs PAT
+
+- **`GITHUB_TOKEN`** : généré automatiquement **pour chaque run**, **expire à la fin du job** (24 h max), limité **à ce dépôt** et aux `permissions:` déclarées dans le workflow (ici `packages: write`, `contents: read`). Rien à stocker, rien à faire tourner ; s'il fuite dans un log, il est inutilisable peu après.
+- **PAT** : lié à **un humain**, longue durée (voire sans expiration), portée sur **tous** ses dépôts/paquets selon les scopes cochés ; à stocker comme secret, à renouveler ; s'il fuite, l'attaquant agit en son nom partout.
+- Limites du `GITHUB_TOKEN` : n'accède qu'au dépôt courant (pas aux autres dépôts/paquets sans autorisation explicite — d'où « Manage Actions access »), durée de vie courte, et les événements qu'il déclenche (push, PR) ne relancent pas de workflows.
+
+### 4. Secrets et variables
+
+- `RENDER_DEPLOY_HOOK` : c'est une URL **qui contient sa propre clé** (`?key=…`) ; quiconque la connaît peut déclencher un déploiement — et, avec `imgURL`, **déployer n'importe quelle image publique** à la place de la nôtre. → **secret** (chiffré, masqué `***` dans les logs, non lisible après création, non transmis aux PR de forks).
+- `APP_URL` : URL publique du site, aucune valeur à cacher → **variable** (lisible, apparaît en clair dans les logs, ce qui aide au débogage).
+- Si le deploy hook fuite : redéploiements intempestifs (déni de service), ou mise en ligne d'une image malveillante. Réaction : Render → Settings → Deploy Hook → **Regenerate** (l'ancienne URL est invalidée), puis mettre à jour le secret GitHub.
+
+### 5. CI vs CD, livraison vs déploiement
+
+- **`test` = CI** (intégration continue) : vérifier automatiquement chaque changement (lint, build, tests) **avant** qu'il rejoigne `main`.
+- **`deploy` = CD** : mettre automatiquement en production ce qui a été intégré.
+- **Livraison continue** : chaque commit de `main` produit un artefact **prêt à déployer** (notre image `sha-…` sur GHCR), mais la mise en prod attend un **geste humain**.
+- **Déploiement continu** : la mise en prod est elle-même automatique, sans intervention.
+- Notre pipeline fait du **déploiement continu** : un merge sur `main` → image → deploy hook → production, sans geste. Le seul geste humain est le merge de la PR (et la protection de branche qui l'exige vert).
+
+### 6. `if: failure()` job vs step
+
+- **Au niveau du job** : `notify-ko` est un job séparé qui « observe » `test`, `image` et `deploy` via `needs:` ; `failure()` y vaut vrai si **l'un d'eux** a échoué. Un seul endroit couvre toute la chaîne.
+- **Dans un step** : `failure()` ne regarde que les **steps précédents du même job**. Un step `if: failure()` placé dans `notify-ko` ne servirait à rien : le job lui-même ne démarrerait pas (son `success()` implicite est faux dès qu'un `needs` échoue). Il faudrait dupliquer le step de notification dans **chaque** job (`test`, `image`, `deploy`).
+
+## Pour aller plus loin
+
+- `workflow_dispatch:` : permettrait de relancer un déploiement à la main depuis l'onglet Actions.
+- Ruleset : « Require approvals » ajoute une revue obligatoire avant merge.

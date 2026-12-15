@@ -1,0 +1,136 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  node-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: node --version
+
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: excuses
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d excuses"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/excuses
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+      - run: npm test
+      - run: npm run test:e2e
+
+  image:
+    needs: test
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Login to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Build and push image
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/excuses-as-a-service"
+          TAG="sha-${GITHUB_SHA:0:7}"
+          docker build \
+            --build-arg GIT_SHA="${GITHUB_SHA:0:7}" \
+            --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            -t "${IMAGE}:${TAG}" \
+            .
+          docker push "${IMAGE}:${TAG}"
+
+  deploy:
+    needs: image
+    runs-on: ubuntu-latest
+    env:
+      # Garde-fou : tant que le secret / la variable ne sont pas créés, on saute le déploiement
+      CAN_DEPLOY: ${{ secrets.RENDER_DEPLOY_HOOK != '' && vars.APP_URL != '' }}
+    steps:
+      - name: Deploy not configured
+        if: env.CAN_DEPLOY != 'true'
+        run: echo "::warning::RENDER_DEPLOY_HOOK (secret) ou APP_URL (variable) absent — déploiement sauté"
+      - name: Trigger Render deploy
+        if: env.CAN_DEPLOY == 'true'
+        run: |
+          curl -fsS -X POST \
+            "${{ secrets.RENDER_DEPLOY_HOOK }}&imgURL=ghcr.io%2Fkiwizz69%2Fexcuses-as-a-service%3Asha-${GITHUB_SHA:0:7}"
+      - name: Wait for /version
+        if: env.CAN_DEPLOY == 'true'
+        run: |
+          SHA="${GITHUB_SHA:0:7}"
+          for i in $(seq 1 18); do
+            BODY="$(curl -fsS "${{ vars.APP_URL }}/version" || true)"
+            echo "essai $i : $BODY"
+            if echo "$BODY" | grep -q "\"commit\":\"${SHA}\""; then
+              echo "Version ${SHA} en ligne"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "La version ${SHA} n'est jamais arrivée sur ${{ vars.APP_URL }}"
+          exit 1
+
+  notify-ko:
+    needs: [test, image, deploy]
+    if: failure()
+    runs-on: ubuntu-latest
+    env:
+      CAN_NOTIFY: ${{ secrets.DISCORD_WEBHOOK_URL != '' }}
+    steps:
+      - name: Webhook not configured
+        if: env.CAN_NOTIFY != 'true'
+        run: echo "::warning::DISCORD_WEBHOOK_URL absent — notification sautée"
+      - name: Notify Discord — failed
+        if: env.CAN_NOTIFY == 'true'
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          curl -fsS -X POST "${{ secrets.DISCORD_WEBHOOK_URL }}" \
+            -H "Content-Type: application/json" \
+            -d "{\"content\":\"❌ Pipeline en échec sur ${{ github.repository }} — ${{ github.event_name }} ${{ github.ref_name }} (sha ${GITHUB_SHA:0:7}) : ${RUN_URL}\"}"
+
+  notify-ok:
+    needs: deploy
+    if: success()
+    runs-on: ubuntu-latest
+    env:
+      CAN_NOTIFY: ${{ secrets.DISCORD_WEBHOOK_URL != '' }}
+    steps:
+      - name: Webhook not configured
+        if: env.CAN_NOTIFY != 'true'
+        run: echo "::warning::DISCORD_WEBHOOK_URL absent — notification sautée"
+      - name: Notify Discord — deployed
+        if: env.CAN_NOTIFY == 'true'
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          curl -fsS -X POST "${{ secrets.DISCORD_WEBHOOK_URL }}" \
+            -H "Content-Type: application/json" \
+            -d "{\"content\":\"✅ ${{ github.repository }} déployé en production (sha ${GITHUB_SHA:0:7}) : ${{ vars.APP_URL }} — ${RUN_URL}\"}"
