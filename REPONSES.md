@@ -237,3 +237,104 @@ Fichier : `.github/workflows/ci.yml` — chaîne `test → image → deploy → 
 | 02-dependance | « chore: outil de debug » | `image` (étape Trivy) | Ajout d'une dépendance (probablement ancienne/vulnérable) dans `dependencies` → elle part dans l'image runtime (`npm ci --omit=dev`) → CVE HIGH/CRITICAL → `--exit-code 1`. Les tests ne la voient pas. |
 | 03-secret | « feat: client GitHub » | `security` (gitleaks) | Un client GitHub « rapide » contient sûrement un jeton (`ghp_…`) en dur dans `src/` → règle `github-pat` de gitleaks. |
 | 04-piege-qui-passe | « refactor: tirage aléatoire » | **aucun** | Un refactor qui casse `/excuses/random` à l'exécution (requête SQL / TypeORM) sans que les tests ne couvrent la route : lint, build, tests, Trivy, gitleaks restent verts → en prod la route renvoie 500. |
+
+## Chapitre 1 — Constats
+
+- **gitleaks** (`zricethezav/gitleaks:v8.30.1 dir /repo --redact`) : vert sur le dépôt propre.
+- **Actions épinglées** : `docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0`, `docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0` (`load: true`, `tags: excuses:ci`), re-tag + `docker push` en fin de job.
+- **Premier passage de Trivy (`aquasec/trivy:0.77.0`) : rouge sur `main` sans aucun sabotage** (run 49594393885) : CVE HIGH dans `tar 7.5.22`, cible « Node.js ». `tar` n'est **pas** une dépendance de l'application (absent de `package-lock.json`) : c'est le `tar` embarqué par **npm** dans l'image de base `node:24-alpine`. Correctif : l'étape finale du Dockerfile supprime npm/npx/corepack/yarn après `npm ci --omit=dev` (l'appli démarre avec `node dist/main`, npm est inutile au runtime). Pipeline vert ensuite (run 49596418983).
+
+## Chapitre 2 — Constats des patchs 1 à 3
+
+| Patch | Prédiction | Job rouge / étape | Ligne du log / annotation | Cause (fichier:ligne) | Prédiction juste ? |
+|---|---|---|---|---|---|
+| 01 « fix: compteur de votes » (run 49597764947) | `test` | `test` → `npm test` | Jest : `● ExcusesService › incrémente les votes de exactement 1` — `expect(received).toBe(expected) Expected: 3 Received: 4` | `src/excuses/excuses.service.ts:35` : `excuse.votes += 1` devenu `excuse.votes += 2` | ✅ |
+| 02 « chore: outil de debug » (run 49598052939) | `image` (Trivy) | `image` → `Scan image (Trivy)` | `CVE-2021-44906 minimist 1.2.5 (corrigé en 1.2.6, 0.2.4) — Node.js` (prototype pollution, CRITICAL) | `package.json:33` : `"minimist": "1.2.5"` ajouté aux `dependencies` (version figée vulnérable, + `package-lock.json`) | ✅ — mais seulement parce que le build/scan tourne sur les branches (cf. adaptations) |
+| 03 « feat: client GitHub » (run 49598620800) | `security` (gitleaks) | `security` → `Scan for secrets` | gitleaks : `Finding: export const GITHUB_TOKEN = 'REDACTED'` · `RuleID: github-pat` · `File: /repo/src/integrations/github.ts` · `Line: 3` · `leaks found: 1` | `src/integrations/github.ts:3` : jeton `ghp_…` en dur (le TODO du stagiaire dit même « externaliser ce token ») | ✅ |
+
+Remarques :
+- Patch 1 : lint, build, e2e, gitleaks verts — seul le test unitaire connaît la règle « +1 exactement ».
+- Patch 2 : `npm ci`, lint, build, tests verts : la dépendance n'est même pas utilisée dans le code. Seul un scanner de vulnérabilités la voit. Trivy la trouve parce qu'elle est dans `dependencies` → installée par `npm ci --omit=dev` dans l'image runtime.
+- Patch 3 : même une fois la branche supprimée, le commit contenant le jeton reste accessible sur GitHub par son SHA. Pour un vrai jeton : **le révoquer immédiatement** (le retirer du code ne suffit pas), puis réécrire l'historique si nécessaire.
+
+Les trois branches ont été supprimées sans merge ; `main` est resté vert.
+
+## Chapitre 2 — Patch 4 « refactor: tirage aléatoire »
+
+- **Prédiction** : aucun job rouge. **Constat** : run de la branche **vert** (run 49598909382), merge sur `main` **vert** (run 49599461941) → image `sha-d4b5d7f` publiée sur GHCR. ✅
+- **Diff** : `src/excuses/excuses.service.ts:21` — `.orderBy('RANDOM()')` → `.orderBy('RAND()')`. `RAND()` est la fonction MySQL ; PostgreSQL ne connaît que `RANDOM()`.
+- **En ligne** : le déploiement Render n'a pas pu être déclenché (secrets absents, job `deploy` sauté), donc la prod n'a jamais reçu cette image. Le symptôme a été reproduit par le smoke test (même image, même Postgres 16) :
+  - `GET /health` → 200 `{"status":"ok"}` ; `GET /excuses` → 200 ;
+  - **`GET /excuses/random` → HTTP 500** `{"statusCode":500,"message":"Internal server error"}` ;
+  - log de l'app : `ERROR [ExceptionsHandler] QueryFailedError: function rand() does not exist`.
+- **Retour arrière** (à rejouer quand le deploy hook existe) : dernière bonne image = `sha-39a0522`
+  ```bash
+  curl -X POST "$RENDER_DEPLOY_HOOK&imgURL=ghcr.io%2Fkiwizz69%2Fexcuses-as-a-service%3Asha-39a0522"
+  curl -i "$APP_URL/excuses/random"   # → 200
+  ```
+- **Smoke test** (A2.3), prédiction : `image` rouge à l'étape Smoke test, pas de push, `deploy` sauté, donc deploy hook **non appelé**. Constat (run 49600076912) : exactement ça — `curl: (22) The requested URL returned error: 500`, étape `Push image` non exécutée, `deploy` skipped, `notify-ko` déclenché. ✅
+- `git apply -R patches/04-piege-qui-passe.patch` + commit « revert: tirage aléatoire » → pipeline **vert** (run 49600621202).
+
+### Fiche d'incident — `/excuses/random` renvoie 500 après le « refactor » du tirage aléatoire
+
+- **Date / Auteur de la fiche** : 15/12/2026 — Baptiste FUSCIELLO
+- **Commit / PR incriminé** : `a900285` « refactor: tirage aléatoire » (branche `sabotage-04`, fusionné sur `main` par `d4b5d7f`)
+- **Symptôme observé** : `GET /excuses/random` → **HTTP 500** `{"statusCode":500,"message":"Internal server error"}` ; `/health` et `/excuses` restent en 200. Log applicatif : `QueryFailedError: function rand() does not exist` (code PostgreSQL 42883).
+- **Job(s) en échec** : aucun avant le correctif (pipeline entièrement vert, image `sha-d4b5d7f` publiée). Après ajout du smoke test : job `image`, étape `Smoke test` (`curl -f` → exit 22).
+- **Cause racine** : `src/excuses/excuses.service.ts:21` — `.orderBy('RANDOM()')` remplacé par `.orderBy('RAND()')`, fonction **MySQL** inexistante en **PostgreSQL**. La chaîne SQL est passée telle quelle à la base : ni TypeScript ni ESLint ne peuvent la valider.
+- **Garde-fou qui aurait dû l'attraper** : un test e2e de `GET /excuses/random` sur une vraie base, ou le **smoke test** de l'image.
+- **Pourquoi il est passé** : **trou de couverture**. Le test unitaire du service mocke le repository (`createQueryBuilder` n'est jamais exécuté contre Postgres) et aucun test e2e ne couvre `/excuses/random` (seulement `/health`, `/excuses`, `POST /excuses`, `POST /excuses/:id/vote`). Le code compile, le lint passe, aucune dépendance ni secret ne change → Trivy et gitleaks n'ont rien à dire. `/health` ne touche pas la base : un check de santé seul n'aurait rien vu non plus.
+- **Correctif** : `git apply -R patches/04-piege-qui-passe.patch` → commit `de640c9` « revert: tirage aléatoire » (retour à `RANDOM()`), pipeline vert. En prod : redéploiement de `sha-39a0522` via le deploy hook (retour arrière S2) puis de la nouvelle image.
+- **Action préventive** : smoke test dans le job `image` (`curl -f` sur les routes qui touchent la base) **avant** le push et le déploiement — en place ; ajouter un test e2e `GET /excuses/random` (200 + forme de l'objet) ; revue de PR obligatoire pour les « refactors » qui touchent à du SQL brut ; à terme, un smoke test post-déploiement sur `APP_URL` qui déclenche le retour arrière automatique.
+
+## Partie B — Sous le capot
+
+### 1. Tag `v6` déplacé vers un commit compromis
+
+Un tag Git est une **étiquette mobile** : le propriétaire du dépôt (ou un attaquant qui a volé ses accès) peut le **redéplacer** vers n'importe quel commit. `uses: docker/build-push-action@v6` exécute donc **le code vers lequel pointe `v6` au moment du run** : du jour au lendemain, et sans aucun changement dans notre dépôt, le pipeline exécute du code malveillant… avec nos droits : `GITHUB_TOKEN` en `packages: write` (pousser une image piégée sur GHCR, que Render déploierait), accès aux secrets du job (deploy hook, webhook), au code source. C'est une attaque **supply chain** (cf. tj-actions/changed-files en 2025).
+
+Un **SHA complet** désigne un contenu **immuable** : le commit `c3c9e26…` sera toujours exactement ce code (on ne peut pas fabriquer un autre commit de même SHA). Le commentaire `# v7.4.0` garde la lisibilité ; la mise à jour devient un changement **explicite et relu** (Dependabot/Renovate savent mettre à jour un SHA épinglé).
+
+### 2. Faux positif vs faux négatif
+
+- **Faux positif** (alerte à tort) :
+  - gitleaks : une chaîne aléatoire de test, un hash ou une clé d'exemple de la doc (`AKIAIOSFODNN7EXAMPLE`) détectés comme secrets ;
+  - Trivy : une CVE dans un paquet présent mais **jamais exécuté** — exactement le `tar` de npm vu au chapitre 1 (le code vulnérable n'était pas utilisé par l'appli), ou une CVE contestée/non applicable à notre usage.
+- **Faux négatif** (problème non détecté) :
+  - gitleaks : un secret dans un format sans règle (mot de passe maison `DATABASE_URL=postgres://admin:Sup3r…@…` découpé en deux variables, encodé en base64), ou un secret dans l'**historique** alors qu'on ne scanne que l'arbre courant (`dir` vs `git`) ;
+  - Trivy : une dépendance vulnérable **pas encore référencée** dans la base de CVE (0-day), un binaire copié à la main sans métadonnées de paquet, ou `--severity HIGH,CRITICAL` qui laisse passer une MEDIUM exploitable.
+- **Le plus dangereux ici : le faux négatif.** Un faux positif coûte du temps (pipeline rouge, on enquête, on ajoute une exception justifiée). Un faux négatif donne une **fausse confiance** : le pipeline est vert, le secret ou la faille partent en production et sur un paquet public — c'est exactement le scénario du patch 4 (pipeline vert, prod cassée).
+
+### 3. Pourquoi scanner l'image et pas seulement le source
+
+`npm audit` sur le dépôt ne voit que `package-lock.json`. Ce qui **tourne réellement** en prod, c'est l'image, qui contient aussi :
+- l'**OS de base** (paquets Alpine : `musl`, `openssl`, `busybox`…) ;
+- le **runtime Node** et ce qu'il embarque (npm et son `tar` vulnérable — invisible pour `npm audit` sur notre projet, attrapé par Trivy) ;
+- le résultat de **notre** Dockerfile : seules les deps de prod (`--omit=dev`), mais aussi tout fichier copié par erreur.
+Inversement, Trivy sur l'image ignore les devDependencies qui ne partent pas en prod (moins de bruit). On scanne **l'artefact qu'on déploie**, après le build, et **avant** le push.
+
+### 4. Où placer chaque garde-fou pour `/excuses/random`
+
+| Garde-fou | Où | Ce qu'il protège pour `/excuses/random` |
+|---|---|---|
+| **lint** (ESLint) | job `test`, sur chaque PR, en premier (rapide) | Erreurs de typage/style dans le service — pas le SQL dans une chaîne |
+| **test unitaire** | job `test`, sur chaque PR | La logique du service avec un repository mocké (ex. retourne `null` si vide) |
+| **test e2e** | job `test` avec Postgres en service, sur chaque PR | **La vraie requête SQL** contre Postgres : `GET /excuses/random` → 200 et un objet `{id,text,votes}` — c'est le test qui manquait au patch 4 |
+| **gitleaks** | job `security`, sur chaque PR et push, bloque `image` | Aucun secret dans le code de la route (ou ailleurs) |
+| **Trivy** | job `image`, après le build, avant le push | Pas de CVE HIGH/CRITICAL dans l'image qui sert la route (driver `pg`, TypeORM, Node, OS) |
+| **smoke test** | job `image`, après Trivy, **avant le push/deploy** | L'**image finale** démarre, se connecte à Postgres, et `curl -f /excuses/random` répond 200 — dernier filet avant la prod |
+| (+ post-déploiement) | job `deploy`, après `/version` | `curl -f $APP_URL/excuses/random` en prod, retour arrière sinon |
+
+Du moins cher au plus cher, et le plus tôt possible : tout ce qui peut échouer sur la PR doit y échouer, avant le merge.
+
+### 5. Patchs 1 à 3 : quel garde-fou, et pourquoi pas les autres ?
+
+- **Patch 1 (votes `+= 2`)** → **test unitaire** (`npm test`). Le code est syntaxiquement valide (lint, build OK), aucune dépendance ni secret (Trivy, gitleaks muets). Le smoke test ne vote pas (il ne fait que des GET) et le test e2e de vote vérifie… peut-être seulement qu'on peut voter, pas la valeur exacte. Seul le test qui encode la règle métier « exactement +1 » le voit.
+- **Patch 2 (`minimist@1.2.5`)** → **Trivy**. La dépendance n'est utilisée nulle part : rien à tester, rien à lint, l'image démarre parfaitement (smoke test vert), pas de secret. Le problème n'est pas un comportement mais une **vulnérabilité connue** d'une version : seule une base de CVE la connaît.
+- **Patch 3 (jeton `ghp_…` en dur)** → **gitleaks**. Une constante exportée inutilisée : compile, passe le lint et les tests, n'ajoute aucun paquet (Trivy scanne les paquets/OS, pas le contenu de `dist/` à la recherche de jetons), ne change aucune route. Seul un scanner de secrets reconnaît le **format** `ghp_` + 36 caractères (règle `github-pat`). Et c'est le seul qui doit bloquer **avant** que le secret parte dans un dépôt/une image publique.
+
+Conclusion : chaque garde-fou voit une **classe** de problèmes et est aveugle aux autres — d'où la défense en profondeur, et le patch 4 montre ce qui arrive quand une classe (le comportement réel contre la vraie base) n'est couverte par aucun.
+
+## Pour aller plus loin — non fait
+
+hadolint, `gitleaks git` avec `fetch-depth: 0`, `trivy fs`.
