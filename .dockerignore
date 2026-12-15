@@ -1,0 +1,22 @@
+# Régénéré par le build (npm ci / npm run build) : inutile, et lourd
+node_modules
+dist
+coverage
+*.tsbuildinfo
+
+# Sensible : ne doit jamais finir dans une image
+.env
+.env.*
+
+# Historique Git, CI et outillage : sans intérêt à l'exécution
+.git
+.github
+.gitignore
+.gitattributes
+.dockerignore
+Dockerfile
+compose.yaml
+patches
+
+# Documentation
+*.md
