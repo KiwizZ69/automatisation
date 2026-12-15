@@ -1,5 +1,7 @@
-name: CI
-on: pull_request
+name: ci
+
+on:
+  pull_request:
 
 jobs:
   node-version:
@@ -9,4 +11,33 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 24
-    - run: node --version
+      - run: node --version
+
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: excuses
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d excuses"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/excuses
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+      - run: npm test
+      - run: npm run test:e2e
