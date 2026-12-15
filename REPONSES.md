@@ -224,6 +224,8 @@ Fichier : `.github/workflows/ci.yml` — chaîne `test → image → deploy → 
 
 ## Adaptations par rapport à l'énoncé
 
+- **Historique réécrit le 15/12/2026** (suppression d'une ligne de co-auteur dans un message de commit) : les SHA de commits ont changé. Les tags d'image cités (`sha-27d61dc`, `sha-39a0522`, `sha-d4b5d7f`…) et les numéros de runs correspondent aux commits **d'avant** la réécriture ; les images existent toujours sur GHCR et restent utilisables pour un retour arrière.
+
 - Pas de `gh` authentifié ni de Docker sur le poste : les PR ne peuvent pas être ouvertes depuis ce poste. Le workflow tourne donc aussi sur **push de toute branche** ; le run de la branche `sabotage-0X` tient lieu de check de PR, et la « fusion » est un `git merge --no-ff` poussé sur `main`.
 - Le job `image` **construit et scanne** l'image (Trivy, smoke test) sur **chaque** événement, mais ne se connecte à GHCR et ne pousse que sur `main` ; `deploy` ne tourne que sur `main`. Sinon une dépendance vulnérable ne serait détectée qu'**après** le merge.
 - Secrets `RENDER_DEPLOY_HOOK` / `DISCORD_WEBHOOK_URL` et variable `APP_URL` pas encore créés : `deploy` et les notifications détectent leur absence et se sautent (avertissement), sans casser `main`.
@@ -279,13 +281,13 @@ Les trois branches ont été supprimées sans merge ; `main` est resté vert.
 ### Fiche d'incident — `/excuses/random` renvoie 500 après le « refactor » du tirage aléatoire
 
 - **Date / Auteur de la fiche** : 15/12/2026 — Baptiste FUSCIELLO
-- **Commit / PR incriminé** : `a900285` « refactor: tirage aléatoire » (branche `sabotage-04`, fusionné sur `main` par `d4b5d7f`)
+- **Commit / PR incriminé** : `83a3f2e` « refactor: tirage aléatoire » (branche `sabotage-04`, fusionné sur `main` par `2e7c5eb` ; image publiée : `sha-d4b5d7f`)
 - **Symptôme observé** : `GET /excuses/random` → **HTTP 500** `{"statusCode":500,"message":"Internal server error"}` ; `/health` et `/excuses` restent en 200. Log applicatif : `QueryFailedError: function rand() does not exist` (code PostgreSQL 42883).
 - **Job(s) en échec** : aucun avant le correctif (pipeline entièrement vert, image `sha-d4b5d7f` publiée). Après ajout du smoke test : job `image`, étape `Smoke test` (`curl -f` → exit 22).
 - **Cause racine** : `src/excuses/excuses.service.ts:21` — `.orderBy('RANDOM()')` remplacé par `.orderBy('RAND()')`, fonction **MySQL** inexistante en **PostgreSQL**. La chaîne SQL est passée telle quelle à la base : ni TypeScript ni ESLint ne peuvent la valider.
 - **Garde-fou qui aurait dû l'attraper** : un test e2e de `GET /excuses/random` sur une vraie base, ou le **smoke test** de l'image.
 - **Pourquoi il est passé** : **trou de couverture**. Le test unitaire du service mocke le repository (`createQueryBuilder` n'est jamais exécuté contre Postgres) et aucun test e2e ne couvre `/excuses/random` (seulement `/health`, `/excuses`, `POST /excuses`, `POST /excuses/:id/vote`). Le code compile, le lint passe, aucune dépendance ni secret ne change → Trivy et gitleaks n'ont rien à dire. `/health` ne touche pas la base : un check de santé seul n'aurait rien vu non plus.
-- **Correctif** : `git apply -R patches/04-piege-qui-passe.patch` → commit `de640c9` « revert: tirage aléatoire » (retour à `RANDOM()`), pipeline vert. En prod : redéploiement de `sha-39a0522` via le deploy hook (retour arrière S2) puis de la nouvelle image.
+- **Correctif** : `git apply -R patches/04-piege-qui-passe.patch` → commit `e8c705e` « revert: tirage aléatoire » (retour à `RANDOM()`), pipeline vert. En prod : redéploiement de `sha-39a0522` via le deploy hook (retour arrière S2) puis de la nouvelle image.
 - **Action préventive** : smoke test dans le job `image` (`curl -f` sur les routes qui touchent la base) **avant** le push et le déploiement — en place ; ajouter un test e2e `GET /excuses/random` (200 + forme de l'objet) ; revue de PR obligatoire pour les « refactors » qui touchent à du SQL brut ; à terme, un smoke test post-déploiement sur `APP_URL` qui déclenche le retour arrière automatique.
 
 ## Partie B — Sous le capot
