@@ -8,7 +8,12 @@ RUN npm run build
 FROM node:24-alpine
 WORKDIR /app
 COPY package*.json ./
-RUN npm ci --omit=dev
+# npm/npx/corepack/yarn ne servent qu'à l'installation : on les retire de l'image
+# runtime (le tar embarqué par npm porte des CVE HIGH remontées par Trivy)
+RUN npm ci --omit=dev \
+ && npm cache clean --force \
+ && rm -rf /usr/local/lib/node_modules /usr/local/bin/npm /usr/local/bin/npx \
+           /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg /opt/yarn-*
 COPY --from=build /app/dist ./dist
 
 ARG GIT_SHA
