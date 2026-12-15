@@ -217,3 +217,23 @@ Fichier : `.github/workflows/ci.yml` — chaîne `test → image → deploy → 
 
 - `workflow_dispatch:` : permettrait de relancer un déploiement à la main depuis l'onglet Actions.
 - Ruleset : « Require approvals » ajoute une revue obligatoire avant merge.
+
+---
+
+# Séance 3 — Inspection continue, Sabotage
+
+## Adaptations par rapport à l'énoncé
+
+- Pas de `gh` authentifié ni de Docker sur le poste : les PR ne peuvent pas être ouvertes depuis ce poste. Le workflow tourne donc aussi sur **push de toute branche** ; le run de la branche `sabotage-0X` tient lieu de check de PR, et la « fusion » est un `git merge --no-ff` poussé sur `main`.
+- Le job `image` **construit et scanne** l'image (Trivy, smoke test) sur **chaque** événement, mais ne se connecte à GHCR et ne pousse que sur `main` ; `deploy` ne tourne que sur `main`. Sinon une dépendance vulnérable ne serait détectée qu'**après** le merge.
+- Secrets `RENDER_DEPLOY_HOOK` / `DISCORD_WEBHOOK_URL` et variable `APP_URL` pas encore créés : `deploy` et les notifications détectent leur absence et se sautent (avertissement), sans casser `main`.
+- Les vulnérabilités Trivy sont remontées en **annotations** (`::error title=Trivy …::`) pour être visibles dans le résumé du run.
+
+## Chapitre 2 — Prédictions (écrites avant d'appliquer les patchs)
+
+| Patch | Message | Prédiction : job en échec | Pourquoi |
+|---|---|---|---|
+| 01-test-casse | « fix: compteur de votes » | `test` (étape `npm test`) | Le « fix » modifie la logique de vote ; le test unitaire du service (`excuses.service.spec.ts`) attend `votes + 1` et doit détecter la régression. |
+| 02-dependance | « chore: outil de debug » | `image` (étape Trivy) | Ajout d'une dépendance (probablement ancienne/vulnérable) dans `dependencies` → elle part dans l'image runtime (`npm ci --omit=dev`) → CVE HIGH/CRITICAL → `--exit-code 1`. Les tests ne la voient pas. |
+| 03-secret | « feat: client GitHub » | `security` (gitleaks) | Un client GitHub « rapide » contient sûrement un jeton (`ghp_…`) en dur dans `src/` → règle `github-pat` de gitleaks. |
+| 04-piege-qui-passe | « refactor: tirage aléatoire » | **aucun** | Un refactor qui casse `/excuses/random` à l'exécution (requête SQL / TypeORM) sans que les tests ne couvrent la route : lint, build, tests, Trivy, gitleaks restent verts → en prod la route renvoie 500. |
