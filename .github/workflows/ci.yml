@@ -91,6 +91,34 @@ jobs:
             --format template \
             --template '{{ range . }}{{ $t := .Target }}{{ range .Vulnerabilities }}::error title=Trivy {{ .Severity }}::{{ .VulnerabilityID }} {{ .PkgName }} {{ .InstalledVersion }} (corrigé en {{ .FixedVersion }}) — {{ $t }}{{ "\n" }}{{ end }}{{ end }}' \
             excuses:ci
+      - name: Smoke test
+        run: |
+          docker network create smoke
+          docker run -d --name pg --network smoke \
+            -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=excuses postgres:16-alpine
+          # TCP (pas le socket) : le serveur temporaire d'initialisation n'écoute pas en TCP
+          for i in $(seq 1 30); do
+            docker exec pg pg_isready -h 127.0.0.1 -U postgres -d excuses && break
+            sleep 1
+          done
+          docker run -d --name app --network smoke -p 3000:3000 \
+            -e DATABASE_URL=postgres://postgres:postgres@pg:5432/excuses excuses:ci
+          for i in $(seq 1 30); do
+            curl -fsS localhost:3000/health && break
+            sleep 1
+          done
+          echo
+          curl -fsS localhost:3000/version; echo
+          curl -fsS localhost:3000/excuses; echo
+          # -f obligatoire : sans lui, un 500 ne ferait pas échouer l'étape
+          curl -fsS localhost:3000/excuses/random; echo
+      - name: Smoke test diagnostics
+        if: failure()
+        run: |
+          echo "::error title=Smoke test::$(curl -sS -o /dev/null -w 'GET /excuses/random -> HTTP %{http_code}' localhost:3000/excuses/random) $(curl -sS localhost:3000/excuses/random)"
+          docker logs app 2>&1 | grep -iE "error|exception|does not exist" | head -5 | while IFS= read -r l; do
+            echo "::error title=docker logs app::${l}"
+          done
       - name: Push image
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
