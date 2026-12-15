@@ -253,7 +253,8 @@ Fichier : `.github/workflows/ci.yml` — chaîne `test → image → deploy → 
 | 03 « feat: client GitHub » (run 49598620800) | `security` (gitleaks) | `security` → `Scan for secrets` | gitleaks : `Finding: export const GITHUB_TOKEN = 'REDACTED'` · `RuleID: github-pat` · `File: /repo/src/integrations/github.ts` · `Line: 3` · `leaks found: 1` | `src/integrations/github.ts:3` : jeton `ghp_…` en dur (le TODO du stagiaire dit même « externaliser ce token ») | ✅ |
 
 Remarques :
-- Patch 1 : lint, build, e2e, gitleaks verts — seul le test unitaire connaît la règle « +1 exactement ».
+- Les lignes Jest (patch 1) et gitleaks (patch 3) sont reconstituées à partir du diff et du format de sortie des outils : sans authentification, l'API ne donne que les annotations (statut des étapes, annotations Trivy et smoke test), pas les logs complets. À confirmer dans l'onglet Actions (runs cités).
+- Patch 1 : lint, build et gitleaks verts ; le test unitaire échoue en premier — le test e2e de vote (`expect(body.votes).toBe(1)`) aurait échoué aussi mais n'est pas atteint.
 - Patch 2 : `npm ci`, lint, build, tests verts : la dépendance n'est même pas utilisée dans le code. Seul un scanner de vulnérabilités la voit. Trivy la trouve parce qu'elle est dans `dependencies` → installée par `npm ci --omit=dev` dans l'image runtime.
 - Patch 3 : même une fois la branche supprimée, le commit contenant le jeton reste accessible sur GitHub par son SHA. Pour un vrai jeton : **le révoquer immédiatement** (le retirer du code ne suffit pas), puis réécrire l'historique si nécessaire.
 
@@ -329,7 +330,7 @@ Du moins cher au plus cher, et le plus tôt possible : tout ce qui peut échouer
 
 ### 5. Patchs 1 à 3 : quel garde-fou, et pourquoi pas les autres ?
 
-- **Patch 1 (votes `+= 2`)** → **test unitaire** (`npm test`). Le code est syntaxiquement valide (lint, build OK), aucune dépendance ni secret (Trivy, gitleaks muets). Le smoke test ne vote pas (il ne fait que des GET) et le test e2e de vote vérifie… peut-être seulement qu'on peut voter, pas la valeur exacte. Seul le test qui encode la règle métier « exactement +1 » le voit.
+- **Patch 1 (votes `+= 2`)** → **test unitaire** (`npm test`). Le code est syntaxiquement valide (lint, build OK), aucune dépendance ni secret (Trivy, gitleaks muets). Le smoke test ne vote pas (il ne fait que des GET). Le test e2e `POST /excuses/:id/vote` vérifie aussi `votes === 1` et l'aurait attrapé, mais il ne s'exécute jamais : `npm test` échoue avant lui dans le même job (c'est voulu : le garde-fou le moins cher arrête en premier). Seuls les tests qui encodent la règle métier « exactement +1 » le voient.
 - **Patch 2 (`minimist@1.2.5`)** → **Trivy**. La dépendance n'est utilisée nulle part : rien à tester, rien à lint, l'image démarre parfaitement (smoke test vert), pas de secret. Le problème n'est pas un comportement mais une **vulnérabilité connue** d'une version : seule une base de CVE la connaît.
 - **Patch 3 (jeton `ghp_…` en dur)** → **gitleaks**. Une constante exportée inutilisée : compile, passe le lint et les tests, n'ajoute aucun paquet (Trivy scanne les paquets/OS, pas le contenu de `dist/` à la recherche de jetons), ne change aucune route. Seul un scanner de secrets reconnaît le **format** `ghp_` + 36 caractères (règle `github-pat`). Et c'est le seul qui doit bloquer **avant** que le secret parte dans un dépôt/une image publique.
 
